@@ -304,6 +304,32 @@ def test_print_mode_fork_works_while_the_session_is_running_elsewhere(tmp_path, 
     assert "branch task" not in json.dumps(transcript(original))
 
 
+def test_print_mode_fork_copies_only_whole_journal_lines(tmp_path, monkeypatch, capsys):
+    srv = FakeResponses([[say("first done")], [say("branch answer")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "first task"]) == 0
+        capsys.readouterr()
+        original = session.for_cwd(tmp_path, interactive_only=False)[0]["path"]
+        journal = original / "log" / "journal.jsonl"
+        with open(journal, "ab") as f:
+            f.write(b'{"ts": 1, "kind": "assistant", "text": "written by another turn')   # caught mid-write
+        before = journal.read_bytes()
+        assert cli.main(["--resume", original.name, "--fork", "-p", "second task"]) == 0
+    finally:
+        srv.close()
+    out, err = capsys.readouterr()
+    assert out == "branch answer\n" and f"Forked {original.name} into " in err
+    assert journal.read_bytes() == before                        # the source keeps its unfinished line
+    branch = next(s["path"] for s in session.for_cwd(tmp_path, interactive_only=False) if s["path"] != original)
+    lines = (branch / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    records = [json.loads(line) for line in lines]               # every line is a whole record
+    assert any(r.get("kind") == "user" and r.get("text") == "second task" for r in records)
+    assert not any("written by another turn" in line for line in lines)
+    assert not any(name.endswith(".tmp") for name in (p.name for p in (branch / "log").iterdir()))
+
+
 @pytest.mark.parametrize("previous_calls", [1, 2, 3])
 def test_print_mode_resume_gets_a_full_max_turns_budget(tmp_path, monkeypatch, capsys, previous_calls):
     script = [[call("bash", k, command="true")] for k in range(1, previous_calls)]
